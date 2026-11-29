@@ -9,7 +9,7 @@ Only the latest release and its most recent modification log are kept here.
 Releases before 2.2.25 are not recorded here; their history is available in
 the git log and is deliberately not reconstructed from memory.
 
-## [2.2.28] - 2026-10-24 (modified 2026-11-25, version unchanged)
+## [2.2.28]
 
 Latest modification log. The version is still 2.2.28.
 
