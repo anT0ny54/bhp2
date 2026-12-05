@@ -48,10 +48,13 @@ for (const name of REQUIRED) {
 // Linux ARM64 or musl hosts when this script is run there. Other developer
 // platforms still get the full declaration check above; their platform-specific
 // native packages are intentionally not required in the install.
-const isLinux = process.platform === "linux";
-const isGlibc = Boolean(process.report?.getReport?.().header?.glibcVersionRuntime);
-const linuxVariant = isGlibc ? "linux" : "linuxmusl";
-const platformPackages = isLinux && ["x64", "arm64"].includes(process.arch)
+// The libc check reads a full process report, so it runs only where its result
+// is used (Linux x64/arm64) rather than on every developer platform.
+const isLinuxTarget = process.platform === "linux" && ["x64", "arm64"].includes(process.arch);
+const linuxVariant = isLinuxTarget
+  ? (process.report?.getReport?.().header?.glibcVersionRuntime ? "linux" : "linuxmusl")
+  : null;
+const platformPackages = isLinuxTarget
   ? [
       `@img/sharp-${linuxVariant}-${process.arch}`,
       `@img/sharp-libvips-${linuxVariant}-${process.arch}`,
