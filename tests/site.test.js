@@ -91,9 +91,14 @@ function loadPage(route, options = {}) {
   };
 }
 
+// The health body the proxy serves, with the Sharp status supplied by the test.
+const healthBody = (sharp) => JSON.stringify({ status: "ok", version: "9.9.9", api: 1, service: "bandwidth-hero-proxy", sharp });
+const SHARP_AVAILABLE = { available: true };
+const SHARP_MISSING = { available: false, error: "boom" };
+
 const HEALTHY = {
   "/api/health": {
-    body: JSON.stringify({ status: "ok", version: "9.9.9", api: 1, service: "bandwidth-hero-proxy", sharp: { available: true } }),
+    body: healthBody(SHARP_AVAILABLE),
   },
   handshake: { headers: { "access-control-allow-origin": "*" }, body: "bandwidth-hero-proxy\n" },
   image: {
@@ -132,7 +137,7 @@ test("diagnostics pass for a healthy proxy and re-enable the button", async () =
 test("a healthy proxy without Sharp is not badged as online", async () => {
   const page = loadPage(router({
     "/api/health": {
-      body: JSON.stringify({ status: "ok", version: "9.9.9", api: 1, service: "bandwidth-hero-proxy", sharp: { available: false, error: "boom" } }),
+      body: healthBody(SHARP_MISSING),
     },
     image: { status: 503, body: "Image processor is unavailable on the Netlify runtime." },
   }));
@@ -292,7 +297,7 @@ test("the image check waits longer than the server's nominal 28 s no-queue path"
 // Sharp missing is a real result; a later handshake timeout is still the request that
 // stopped the run, so it must be reported as the timeout, not as "Diagnostics stopped".
 test("a handshake timeout after a Sharp failure is reported on the handshake, not skipped", { timeout: 3_000 }, async () => {
-  const health = { body: JSON.stringify({ status: "ok", version: "9.9.9", api: 1, service: "bandwidth-hero-proxy", sharp: { available: false, error: "boom" } }) };
+  const health = { body: healthBody(SHARP_MISSING) };
   const page = loadPage(router({ "/api/health": health, handshake: { stallBody: true } }));
   await page.run();
   assert.equal(page.state("reachable"), "Passed");
@@ -309,7 +314,7 @@ test("a handshake timeout after a Sharp failure is reported on the handshake, no
 // timeout in the same state (Sharp missing), so the badge does not depend on
 // how the request failed.
 test("a handshake HTTP error after a Sharp failure is badged as a handshake failure, like a timeout", async () => {
-  const health = { body: JSON.stringify({ status: "ok", version: "9.9.9", api: 1, service: "bandwidth-hero-proxy", sharp: { available: false, error: "boom" } }) };
+  const health = { body: healthBody(SHARP_MISSING) };
   const page = loadPage(router({ "/api/health": health, handshake: { status: 503, body: "API unavailable" } }));
   await page.run();
   assert.equal(page.state("reachable"), "Passed");

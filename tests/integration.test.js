@@ -12,7 +12,7 @@ import sharp from "sharp";
 
 import { handler, configureForTests, resetConfigForTests } from "../functions/index.js";
 import { PRIVATE_HOST_ERROR, resolveAndValidateRemoteUrl } from "../util/validate.js";
-import { noisePng } from "./fixtures.js";
+import { animatedWebp, noisePng } from "./fixtures.js";
 
 let server;
 let baseUrl;
@@ -81,27 +81,9 @@ function tinyJpeg() {
     .toBuffer();
 }
 
-// Three distinct 32x32 frames stacked vertically. Sharp's raw pageHeight option
-// marks the frame boundaries; passing an array of encoded buffers to sharp()
-// does not reliably create an animated output.
+// Three distinct frames joined with Sharp's animated-input API.
 async function threeFrameWebp() {
-  const frameSize = 32 * 32 * 3;
-  const frame = (r, g, b) => {
-    const pixels = Buffer.alloc(frameSize);
-    for (let offset = 0; offset < pixels.length; offset += 3) {
-      pixels[offset] = r;
-      pixels[offset + 1] = g;
-      pixels[offset + 2] = b;
-    }
-    return pixels;
-  };
-  const animated = await sharp(Buffer.concat([
-    frame(255, 0, 0),
-    frame(0, 255, 0),
-    frame(0, 0, 255),
-  ]), {
-    raw: { width: 32, height: 96, channels: 3, pageHeight: 32 },
-  }).webp({ delay: [100, 100, 100], loop: 0 }).toBuffer();
+  const animated = await animatedWebp(32, 32, ["red", "lime", "blue"]);
   const metadata = await sharp(animated, { animated: true }).metadata();
   assert.equal(metadata.pages, 3, 'threeFrameWebp fixture must contain three frames');
   return animated;
@@ -166,6 +148,23 @@ test("redirects to unsupported schemes return 502", async () => {
     assert.equal(response.statusCode, 502, `location=${location}: ${response.body}`);
     assert.match(response.body, /invalid redirect location/i, `location=${location}`);
   }
+});
+
+test("a redirect that adds credentials is a 502 and its target is never requested", async () => {
+  let targetRequested = false;
+  routes.set("/to-credentialed.png", (res) => {
+    res.writeHead(302, { location: `${otherOriginUrl.replace("http://", "http://bob:hunter2@")}/secret.png` });
+    res.end();
+  });
+  routes.set("/secret.png", (res) => {
+    targetRequested = true;
+    res.writeHead(200, { "content-type": "image/png" });
+    res.end();
+  });
+  const response = await handler(event(`${baseUrl}/to-credentialed.png`));
+  assert.equal(response.statusCode, 502, response.body);
+  assert.match(response.body, /invalid redirect location/i);
+  assert.equal(targetRequested, false, "a credentialed redirect target must not be fetched");
 });
 
 test("standard redirect statuses without Location are reported as upstream gateway failures", async () => {
@@ -393,6 +392,15 @@ test("more than 5 redirects return 508", async () => {
   }
   const response = await handler(event(`${baseUrl}/loop-0.png`));
   assert.equal(response.statusCode, 508, response.body);
+
+  // The sixth redirect response is over the limit even without a Location
+  // header, so it is still 508 rather than the missing-Location 502.
+  for (let i = 0; i < 5; i += 1) {
+    routes.set(`/bare-loop-${i}.png`, (res) => { res.writeHead(302, { location: `/bare-loop-${i + 1}.png` }); res.end(); });
+  }
+  routes.set("/bare-loop-5.png", (res) => { res.writeHead(302); res.end(); });
+  const bare = await handler(event(`${baseUrl}/bare-loop-0.png`));
+  assert.equal(bare.statusCode, 508, bare.body);
 });
 
 test("WebP never-enlarge returns browser-safe originals with their detected type", async () => {
@@ -447,10 +455,7 @@ test("source above the 6 MP decode limit returns 413, not 500; exactly 6 MP is a
 test("the decode limit counts every frame of an animated source", async () => {
   // Two 3.2 MP frames (6.4 MP in total). Frames differ, otherwise the encoder
   // merges them into one. Each frame alone is under the limit; the stack is not.
-  const frame = (value) => Buffer.alloc(2000 * 1600 * 3, value);
-  const animated = await sharp(Buffer.concat([frame(40), frame(200)]), {
-    raw: { width: 2000, height: 3200, channels: 3, pageHeight: 1600 },
-  }).webp({ delay: [100, 100], loop: 0 }).toBuffer();
+  const animated = await animatedWebp(2000, 1600, ["#282828", "#c8c8c8"]);
   assert.equal((await sharp(animated, { animated: true }).metadata()).pages, 2, "fixture must be multi-frame");
   serve("/anim-big.webp", animated, "image/webp");
   const response = await handler(event(`${baseUrl}/anim-big.webp`));
@@ -557,6 +562,16 @@ test("every x-* telemetry header is exposed to cross-origin readers", async () =
   for (const name of telemetry) assert.ok(exposed.includes(name), `${name} is not exposed`);
   // And the list must not name headers that are never sent.
   for (const name of exposed) assert.ok(name in response.headers, `${name} is exposed but not sent`);
+});
+
+test("application/octet-stream image bodies are detected from their bytes", async () => {
+  const input = await noisePng(60, 40);
+  serve("/generic-binary.png", input, "application/octet-stream");
+
+  const response = await handler(event(`${baseUrl}/generic-binary.png`));
+  assert.equal(response.statusCode, 200, response.body);
+  assert.match(response.headers["content-type"], /^image\//);
+  assert.equal(response.headers["x-bh-original-size"], String(input.length));
 });
 
 test("a non-image upstream Content-Type is rejected with 415", async () => {

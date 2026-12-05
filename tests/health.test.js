@@ -22,15 +22,19 @@ test("release version and feature metadata stay in sync", () => {
   assert.ok(contractLines.includes(`| ${PROXY_VERSION} | ${API_VERSION} | Stable |`));
   assert.ok(backendContract.includes(`X-BH-Features: ${FEATURES.join(",")}`));
   assert.ok(backendContract.includes(`X-BH-Version: ${PROXY_VERSION}`));
-  // The README names the current release and the changelog's newest entry is it.
+  // The README names the current release and the changelog retains exactly
+  // one heading for it; this also catches duplicated latest-release headings.
   assert.ok(readme.includes(`**${PROXY_VERSION}**`), "README.md must name the current release");
-  assert.equal(changelog.match(/^## \[([^\]]+)\]/m)?.[1], PROXY_VERSION, "CHANGELOG.md newest entry must be the current release");
+  const changelogVersions = [...changelog.matchAll(/^## \[([^\]]+)\]/gm)].map((match) => match[1]);
+  assert.deepEqual(changelogVersions, [PROXY_VERSION],
+    "CHANGELOG.md must contain exactly one heading for the current release");
 });
 
-// netlify.toml repeats these three headers for the static pages. Each must appear
-// exactly once there, with the same value util/headers.js sends from functions.
+// Netlify [[headers]] applies to static files, not function responses. Keep the
+// static-page values in parity with the function headers in util/headers.js.
+// Each must appear exactly once in netlify.toml.
 test("netlify.toml's site-wide security headers match util/headers.js", () => {
-  for (const name of ["X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy"]) {
+  for (const name of ["X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy"]) {
     const values = [...netlifyToml.matchAll(new RegExp(`^\\s*${name} = "([^"]*)"`, "gm"))].map((m) => m[1]);
     assert.equal(values.length, 1, `${name} must be set exactly once in netlify.toml`);
     assert.equal(values[0], BASE_HEADERS[name.toLowerCase()], `${name} differs from util/headers.js`);
@@ -106,4 +110,14 @@ test("every test file is wired into exactly one of the package.json suites", () 
   assert.equal(packageJson.scripts.test, "yarn run test:fast && yarn run test:integration", '"test" must run both suites');
   assert.equal(new Set(all).size, all.length, "a test file must not be listed more than once");
   assert.deepEqual(all.sort(), files, "test:fast and test:integration must list exactly the files in tests/, each once");
+});
+
+// Every header util/headers.js sends with each response must be named in the
+// backend contract, so the documented CORS/security surface cannot silently lag
+// behind the code. Header names are compared in their title-cased form.
+test("every header sent by util/headers.js is documented in the backend contract", () => {
+  for (const name of Object.keys(BASE_HEADERS)) {
+    const documented = name.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join("-");
+    assert.ok(backendContract.includes(`${documented}:`), `${documented} is sent but not documented in docs/backend-contract.md`);
+  }
 });

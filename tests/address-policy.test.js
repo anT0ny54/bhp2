@@ -7,6 +7,7 @@
 // fixtures taken from the IANA special-purpose registries.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
 
 import {
   ALLOWED_IPV4_CIDRS,
@@ -271,22 +272,14 @@ test("malformed addresses fail closed", () => {
 // An empty answer means the name did not resolve. It is not a private address,
 // so it must not be reported as 403 (docs/backend-contract.md: 502 for DNS failure).
 test("a DNS answer with no addresses is a resolution failure (502), not a private host (403)", async () => {
-  const dns = (await import("node:dns/promises")).default;
-  const realLookup = dns.lookup;
-  dns.lookup = async () => [];
-  try {
-    const result = await resolveAndValidateRemoteUrl("http://dns-empty.test/a.png");
-    assert.equal(result.valid, false);
-    assert.equal(result.statusCode, 502);
-  } finally {
-    dns.lookup = realLookup;
-  }
+  const result = await withDnsAnswer([], () => resolveAndValidateRemoteUrl("http://dns-empty.test/a.png"));
+  assert.equal(result.valid, false);
+  assert.equal(result.statusCode, 502);
 });
 
 // Replaces dns.lookup for one call, so a hostname's DNS answer can be chosen
 // (no network access) while the real validation and pinning code runs.
 async function withDnsAnswer(answer, run) {
-  const dns = (await import("node:dns/promises")).default;
   const realLookup = dns.lookup;
   dns.lookup = async () => answer;
   try {

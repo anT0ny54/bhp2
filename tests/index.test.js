@@ -15,7 +15,7 @@ import {
   originalSatisfiesRequest,
   parseInteger,
 } from "../functions/index.js";
-import { INVALID_URL_ERROR, PRIVATE_HOST_ERROR } from "../util/validate.js";
+import { CREDENTIALS_URL_ERROR, INVALID_URL_ERROR, PRIVATE_HOST_ERROR } from "../util/validate.js";
 import { BASE_HEADERS } from "../util/headers.js";
 
 test("Sharp timeout messages are classified as timeouts", () => {
@@ -44,6 +44,21 @@ test("OPTIONS returns 204", async () => {
   assert.equal(response.statusCode, 204);
 });
 
+test("all image-endpoint response paths use the same Netlify cache selector", async () => {
+  const responses = [
+    ["handshake", await handler({ httpMethod: "GET", queryStringParameters: {} })],
+    ["method rejection", await handler({ httpMethod: "POST", queryStringParameters: {} })],
+    ["preflight", await handler({ httpMethod: "OPTIONS", queryStringParameters: {} })],
+    ["invalid URL", await handler({ httpMethod: "GET", queryStringParameters: { url: "ftp://example.com/image.png" } })],
+    ["private host", await handler({ httpMethod: "GET", queryStringParameters: { url: "http://127.0.0.1/image.png" } })],
+    ["credential URL", await handler({ httpMethod: "GET", queryStringParameters: { url: "https://user:pass@8.8.8.8/image.png" } })],
+  ];
+
+  for (const [kind, response] of responses) {
+    assert.equal(response.headers["netlify-vary"], "query", `${kind} response`);
+  }
+});
+
 test("non-HTTP URLs are rejected with 400", async () => {
   for (const url of ["ftp://example.com/a.png", "example.com/a.png", "http://"]) {
     const response = await handler({ httpMethod: "GET", queryStringParameters: { url } });
@@ -67,6 +82,22 @@ test("private hosts are rejected with 403 (not 400) before any fetch", async () 
     const response = await handler({ httpMethod: "GET", queryStringParameters: { url } });
     assert.equal(response.statusCode, 403, url);
     assert.equal(response.body, PRIVATE_HOST_ERROR, url);
+  }
+});
+
+// Credentials are refused before any DNS or socket work: a `user:pass@` URL
+// would be sent upstream as an Authorization header and stored in the public
+// CDN cache key.
+test("URLs with credentials are rejected with 400 before any fetch", async () => {
+  for (const url of [
+    "http://alice:s3cret@8.8.8.8/a.png",
+    "https://alice@1.1.1.1/a.png",
+    "http://:pw@8.8.8.8/a.png",
+  ]) {
+    const response = await handler({ httpMethod: "GET", queryStringParameters: { url } });
+    assert.equal(response.statusCode, 400, url);
+    assert.equal(response.body, CREDENTIALS_URL_ERROR, url);
+    assert.equal(response.headers["cache-control"], "private, no-store", url);
   }
 });
 
@@ -96,6 +127,11 @@ test("an empty quality parameter falls through to the legacy l alias", () => {
   // quality=0 is present: it must not fall through to l (it clamps to 1 later).
   assert.equal(getQualityParameter({ quality: "0", l: "5" }), "0");
   assert.equal(parseInteger(getQualityParameter({ quality: "0", l: "5" }), 60, 1, 100), 1);
+  // A whitespace-only quality is blank, not a value: the legacy alias applies.
+  assert.equal(parseInteger(getQualityParameter({ quality: " ", l: "5" }), 60, 1, 100), 5);
+  assert.equal(parseInteger(getQualityParameter({ quality: "\t", l: "5" }), 60, 1, 100), 5);
+  // A null value (never produced by Netlify, but a valid JS object) is absent too.
+  assert.equal(parseInteger(getQualityParameter({ quality: null, l: "5" }), 60, 1, 100), 5);
   assert.equal(getQualityParameter({ quality: "40" }), "40");
   assert.equal(getQualityParameter({ l: "30" }), "30");
   assert.equal(getQualityParameter({}), undefined);
