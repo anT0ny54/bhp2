@@ -1,13 +1,14 @@
 [build]
-  publish = "."
+  command = "node scripts/build-site.mjs"
+  publish = "dist"
   functions = "functions"
 
 [functions]
   node_bundler = "esbuild"
   # Keep Sharp external because it loads native binaries at runtime.
   external_node_modules = ["sharp"]
-  # Netlify Node.js Functions use Linux x86_64 in this deployment.
-  # Include only Sharp's matching native runtime packages, not every @img platform.
+  # This deployment targets Linux x86_64; keep these native packages aligned
+  # with the actual function architecture and inspect the built artifact on changes.
   included_files = [
     "node_modules/sharp/**/*",
     "node_modules/@img/sharp-linux-x64/**/*",
@@ -20,13 +21,11 @@
   status = 200
   force = true
 
-# NOTE: CORS headers for /api/* responses are set inside the functions from
-# util/headers.js (the single source of truth). Do NOT re-add CORS headers here:
-# the hand-copied duplication between this file and util/headers.js is the drift
-# pattern that caused regressions in 2.2.4/2.2.6.
-# The three security headers in the /* block below also match /api/* by path.
-# They are needed for the static pages, and they must carry the same values as
-# util/headers.js; tests/health.test.js fails if they drift apart.
+# CORS and security headers for function responses are set by the functions
+# from util/headers.js. Netlify [[headers]] rules apply only to static files,
+# not function responses, so this block is for static pages only. Keep its four
+# security-header values identical to util/headers.js; tests/health.test.js
+# fails if the two policies drift apart. Do not duplicate CORS headers here.
 
 [[headers]]
   for = "/*"
@@ -34,6 +33,7 @@
     X-Frame-Options = "DENY"
     X-Content-Type-Options = "nosniff"
     Referrer-Policy = "no-referrer"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
 
 # Static site assets are stable between releases; modest browser caching
 # avoids re-downloading site.js/site.css on every repeat visit.

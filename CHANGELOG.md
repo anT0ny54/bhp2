@@ -9,81 +9,68 @@ Only the latest release and its most recent modification log are kept here.
 Releases before 2.2.25 are not recorded here; their history is available in
 the git log and is deliberately not reconstructed from memory.
 
-## [2.2.28]
+## [2.2.29]
 
-Latest modification log. The version is still 2.2.28.
+Latest modification log: repository review pass covering dead code, conflicts,
+bugs and optimization opportunities. The project release remains **2.2.29**; no
+project version or next-version value was changed, and no dependency was added,
+removed or updated.
 
-### Changed
+### Fixed
 
-- `functions/index.js`: the 20 s request/fallback deadline now uses
-  `performance.now()` from `node:perf_hooks` instead of `Date.now()`. The
-  deadline is elapsed-time logic, so a wall-clock correction must not extend
-  the fallback window or make it expire early. The request-start timestamp and
-  every deadline comparison now use the same monotonic clock.
-- `tests/compress.test.js`: strengthened the expired-deadline regression by
-  moving `Date.now()` backwards while keeping the monotonic deadline expired.
-  This now fails if a future change reintroduces a wall-clock comparison.
-- `tests/integration.test.js`: added a zero-budget handler regression that
-  moves the wall clock forward and verifies the handler's start timestamp and
-  compression deadline checks share the same monotonic time source.
-- `.nvmrc`: pins Node.js 22.23.5, the current Node 22 LTS security release.
-  Netlify reads this file directly, and both GitHub Actions workflows now use
-  `node-version-file`; the duplicate Node version setting was removed from
-  `netlify.toml`. This keeps deployment builds and CI on one version source.
-- `tests/health.test.js`: added a guard that Netlify and both workflows use
-  `.nvmrc`, that no competing Node version override remains in `netlify.toml`,
-  and that the pin satisfies `package.json`'s minimum Node requirement.
-- `tests/integration.test.js`: moved the three-frame WebP fixture's metadata
-  assertion into its shared helper and removed the duplicate assertion from
-  one consumer. Every test now verifies that the fixture is actually animated
-  before asserting proxy behavior.
-- `README.md`: clarifies that `.nvmrc` is the single Node.js version source,
-  documents the monotonic request-budget behavior and test totals, and explains
-  the Sharp `raw.pageHeight` requirement for the multi-frame fixtures.
+- `getQualityParameter` treated a `null` `quality` as present, so it shadowed the
+  legacy `l` alias and the request silently used the default quality (60). A
+  `null` (or `undefined`) `quality` now falls through to `l`, as the code comment
+  and the README already described. Netlify never sends null query values, so
+  production traffic is unaffected. A new assertion in the existing legacy-alias
+  test in `tests/index.test.js` fails on the previous code and passes on this one.
+- `README.md`: the `tests/index.test.js` suite description repeated "method
+  handling" and "invalid URL"; the duplicates are removed and the null case is
+  documented.
 
-### Audit without change
+### Reviewed and not changed
 
-- Reconstructed the cumulative project from the supplied `bhp2-main.zip`, then
-  applied `bhp2-final-modified-files.zip`,
-  `bhp2-reaudit-modified-files.zip`, `bhp2-round4-modified-files.zip` and
-  `bhp2-round5-modified-files.zip` in that order. The resulting tree contained
-  32 files and 5,157 lines before this round's documentation edits. Every file,
-  including the complete dependency lockfile, was read in full before
-  judgement.
-- Compared the merged tree with the original base. The cumulative delta remains
-  exactly 10 paths; this round did not require another production-code change.
-  No additional unused production declarations, imports or exports, conflicting
-  configuration, or production-code defects were found. No further dead or
-  redundant production code was safe to remove without changing behavior, and
-  no performance tuning was justified without deployment benchmarks.
-- Rechecked the HTTP/SSRF policy, redirect handling, response headers,
-  image-size limits, adaptive fallback, monotonic request budget, health
-  endpoint, diagnostics page, release metadata, Node.js version source and
-  workflow configuration against their tests and `docs/backend-contract.md`.
-  The existing Node.js 22.23.5 pin is retained in `.nvmrc` and remains the sole
-  version source for Netlify and both GitHub Actions workflows.
-- The README's CI description now explicitly includes manual
-  `workflow_dispatch`, matching `.github/workflows/ci.yml`. The README's test
-  totals and Sharp fixture compatibility note were checked against the current
-  package scripts and test suite.
+- Source review: every shipped file was read (`functions/`, `util/`, `site.js`,
+  `site.css`, `index.html`, `scripts/`, `netlify.toml`, `package.json`, the
+  workflows, `dependabot.yml`, every test file, `docs/backend-contract.md`,
+  `README.md`).
+- Dead-code scan: a mechanical scan of every module-level declaration, CSS class
+  selector and HTML id found no unused code. Two exports are used only by tests,
+  `resetConfigForTests` and `isPrivateIp`; they are the documented test seams and
+  were kept.
+- Resolver seam: `fetchImage` resolves every hop through `settings.resolveRemoteUrl`,
+  so the pinned test resolver used by the integration suite is effective. This
+  was checked by running the handler with an injected resolver.
+- Documentation against code: release number, test totals (63 fast, 53
+  integration, 116 overall), the 32 `yarn.lock` entries, the nine syntax-checked
+  files, status codes, limits and headers in the contract agree with the
+  implementation.
+- Optimization: none applied. The candidates reviewed (the probe and encode each
+  creating a Sharp pipeline, the per-call filtering of the fallback width ladder,
+  and regenerating the same animated fixture across integration tests) are either
+  deliberate, documented trade-offs or save negligible time. The project rule is
+  to benchmark before optimizing, and Sharp could not be run here to benchmark.
 
 ### Verification
 
-- Every checked-in `.js` and `.mjs` file passes `node --check`.
-- All 59 network-free tests pass on Node.js 22.16.0 with the available global
-  Sharp 0.34.1.
-- The integration/compression run passes 48 of 51 tests with Sharp 0.34.1.
-  The three failures depend on multi-frame fixtures created with Sharp's
-  `raw.pageHeight` input option, which was added in Sharp 0.34.3; the available
-  0.34.1 build therefore returns static images. The shared three-frame helper
-  now asserts its frame count immediately, so both consumers fail at fixture
-  creation rather than producing a misleading downstream proxy assertion.
-  These are dependency-version fixture failures, not verified source-code
-  regressions. The suite still needs a run with the pinned Sharp 0.35.5.
-- `yarn run check` and `yarn install --frozen-lockfile` could not be run because
-  Yarn is not installed. The direct Sharp pin check correctly rejects the
-  available global 0.34.1 build and its native packages, which do not match the
-  repository's Sharp 0.35.5 / libvips 1.3.4 pins.
-- Not verified: a real browser, live internet hosts, a Netlify Deploy Preview,
-  real deployment latency, memory use, cold starts, artifact size or
-  concurrent-load safety.
+- `test:fast`: 63 of 63 passed, run in this review environment on the five
+  network-free suites (`index`, `health`, `address-policy`, `site`, `deploy`).
+- The package's `validate` syntax checks passed on all nine shipped JavaScript and
+  MJS files, and the test files parse.
+- The new `null` assertion was confirmed to fail on the previous code.
+- Not run here: `test:integration` (`compress` and `integration` suites). Sharp is
+  not installed in this environment and it has no network access. These suites
+  and `yarn run check` must run in CI with a project-local
+  `yarn install --frozen-lockfile` before release. The `null` change is not on any
+  Sharp code path.
+
+### Not verified here
+
+- `yarn install --frozen-lockfile` and `yarn run check` were not run, because
+  Yarn Classic and network access are not available in this environment.
+- The GitHub Actions versions (`actions/checkout@v7`, `actions/setup-node@v7`,
+  `peter-evans/create-pull-request@v8`), and the packaging of Sharp's transitive
+  runtime dependencies in the Netlify function, could not be checked offline.
+  Confirm both on the next CI run and on a Deploy Preview.
+- `/api/health` returns Sharp's load error text, which can include module paths.
+  This is intentional for diagnostics and was left unchanged.
