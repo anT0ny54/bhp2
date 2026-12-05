@@ -3,6 +3,7 @@ import net from "node:net";
 
 export const INVALID_URL_ERROR = "Invalid URL. Only HTTP and HTTPS URLs are supported.";
 export const PRIVATE_HOST_ERROR = "Requests to private or local addresses are not allowed.";
+export const CREDENTIALS_URL_ERROR = "Credentials in the image URL are not allowed.";
 const DNS_RESOLUTION_ERROR = "Unable to resolve the remote host.";
 const DNS_LOOKUP_TIMEOUT_MS = 2_000;
 
@@ -174,6 +175,9 @@ function parseHttpUrl(value) {
 function validateRemoteUrl(value) {
   const url = parseHttpUrl(value);
   if (!url) return { valid: false, error: INVALID_URL_ERROR, statusCode: 400 };
+  // `user:pass@host` would be sent upstream as an Authorization header and would
+  // be stored in the public CDN cache key, so such URLs are refused outright.
+  if (url.username || url.password) return { valid: false, error: CREDENTIALS_URL_ERROR, statusCode: 400 };
   // URL#hostname keeps the brackets on IPv6 literals ("[2606:4700::1111]"), which
   // getaddrinfo cannot resolve and net.isIP() does not accept. Strip them here so
   // the policy check, DNS lookup and socket pinning all see the bare address.

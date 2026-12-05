@@ -1,8 +1,8 @@
-// Single source of truth for the CORS/security headers shared by every
-// /api/* response, and for the response-object shape both functions return.
-// netlify.toml deliberately carries NO hand-copied [[headers]] block for
-// /api/* — that copy used to drift from the runtime headers. Static assets get
-// their Cache-Control from netlify.toml, not from here.
+// Shared source of truth for the CORS/security headers returned by both
+// functions. netlify.toml keeps a matching copy of the four security-header
+// values for static files only; Netlify does not apply [[headers]] rules to
+// function responses. tests/health.test.js keeps the static copy in parity.
+// Static assets get their Cache-Control from netlify.toml, not from here.
 
 // Cross-origin callers can only read response headers outside the CORS-safelisted
 // set when they are listed in Access-Control-Expose-Headers. These are the
