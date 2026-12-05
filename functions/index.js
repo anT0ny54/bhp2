@@ -17,7 +17,6 @@ const DETECTED_IMAGE_TYPES = Object.freeze({
   gif: "image/gif",
   tiff: "image/tiff",
   jxl: "image/jxl",
-  svg: "image/svg+xml",
 });
 
 // Formats every Chromium-based browser (Bandwidth Guardian's targets) can
@@ -80,15 +79,18 @@ const UPSTREAM_ACCEPT_LANGUAGE = "en-US,en;q=0.9";
 // protection and stripped on cross-origin redirects.
 const FORWARDED_REQUEST_HEADERS = ["dnt", "referer"];
 
+// Netlify requires the same cache-key selector on every response from a URL,
+// including the cacheable handshake, no-store errors, and preflights. Vary on
+// the complete query so legacy upstream parameters (w, h, etc.) cannot collide
+// with a different image in the shared cache.
+const QUERY_VARIANCE_HEADERS = Object.freeze({ "netlify-vary": "query" });
+
 // Browser cache is deliberately short-lived because extension settings are
 // encoded into the URL. Netlify's CDN keeps the expensive compressed result.
 const PUBLIC_CACHE_HEADERS = Object.freeze({
+  ...QUERY_VARIANCE_HEADERS,
   "cache-control": "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=604800",
   "netlify-cdn-cache-control": "public, durable, s-maxage=2592000, stale-while-revalidate=604800",
-  // The same instruction must be returned for every response from this URL.
-  // Vary on the complete query so unencoded legacy image parameters (w, h, etc.)
-  // cannot collide with a different upstream image in the shared cache.
-  "netlify-vary": "query",
   // These client headers are forwarded upstream and can change hotlink-protected
   // or privacy-sensitive variants. Netlify respects standard Vary alongside
   // Netlify-Vary; its Netlify-Vary header selector does not support Referer.
@@ -96,6 +98,7 @@ const PUBLIC_CACHE_HEADERS = Object.freeze({
 });
 const PRIVATE_CACHE_HEADERS = Object.freeze({
   "cache-control": "private, no-store",
+  ...QUERY_VARIANCE_HEADERS,
 });
 const TEXT_ERROR_HEADERS = Object.freeze({
   "content-type": TEXT_CONTENT_TYPE,
@@ -227,11 +230,13 @@ function parseBoolean(value) {
   return value === "1" || value === "true";
 }
 
-// `quality` wins whenever it is present and non-empty, so quality=0 clamps to 1
-// instead of falling through to the legacy alias. An empty `quality=` counts as
-// absent, so `l` still applies (`??` alone let "" shadow the alias).
+// `quality` wins whenever it is present and non-blank, so quality=0 clamps to 1
+// instead of falling through to the legacy alias. An absent (undefined or null),
+// empty or whitespace-only `quality=` counts as absent, so `l` still applies
+// (`??` alone let "" shadow the alias, and a blank value parsed to the default
+// instead of using `l`).
 export function getQualityParameter(query = {}) {
-  return query.quality !== undefined && query.quality !== "" ? query.quality : query.l;
+  return query.quality != null && String(query.quality).trim() !== "" ? query.quality : query.l;
 }
 
 // Header names arrive with whatever casing the caller used.
@@ -332,7 +337,9 @@ function resolveRedirect(location, base) {
   } catch {
     throw createHttpError(502, "Upstream sent an invalid redirect location.");
   }
-  if (next.protocol !== "http:" && next.protocol !== "https:") {
+  // Same policy as the client URL (util/validate.js): no credentials, ever.
+  // A redirect that adds them is an upstream fault, so it is a 502, not a 400.
+  if ((next.protocol !== "http:" && next.protocol !== "https:") || next.username || next.password) {
     throw createHttpError(502, "Upstream sent an invalid redirect location.");
   }
   return next;
@@ -381,10 +388,10 @@ async function fetchImage(eventHeaders, initialUrl) {
       if (REDIRECT_STATUSES.has(status)) {
         // agent:false, so destroying the response closes the socket.
         upstream.destroy();
+        if (redirect === MAX_REDIRECTS) throw createHttpError(508, "Too many upstream redirects.");
         if (typeof location !== "string" || !location.trim()) {
           throw createHttpError(502, "Upstream sent a redirect without a Location header.");
         }
-        if (redirect === MAX_REDIRECTS) throw createHttpError(508, "Too many upstream redirects.");
         const next = resolveRedirect(location, target);
         if (next.origin !== target.origin) {
           upstreamHeaders = { ...upstreamHeaders };
@@ -407,9 +414,14 @@ async function fetchImage(eventHeaders, initialUrl) {
         .trim()
         .toLowerCase();
 
-      // Keep compatibility with CDNs that omit Content-Type. Sharp validates
-      // the actual bytes later. Explicit non-image responses are rejected early.
-      if (contentType && !contentType.startsWith("image/")) {
+      // CDNs may label valid image bytes as application/octet-stream. Let Sharp
+      // identify that generic binary payload from its bytes; reject explicit
+      // non-image types before downloading the body.
+      if (
+        contentType &&
+        !contentType.startsWith("image/") &&
+        contentType !== "application/octet-stream"
+      ) {
         upstream.destroy();
         throw createHttpError(415, `Upstream returned a non-image response (${contentType}).`);
       }
@@ -639,7 +651,6 @@ export async function compressImage(
     const width = candidates.find((w) => w <= estimate) ?? candidates[candidates.length - 1];
 
     const probe = await encodeFallback(fallbackQuality, width);
-    const probeWidth = Math.min(width, probe.info.width);
     if (probe.data.length <= maxOutputBytes) {
       best = probe.data;
       fitWidth = width;
@@ -648,7 +659,7 @@ export async function compressImage(
       missWidth = width;
     }
     previous = last;
-    last = { width: probeWidth, size: probe.data.length };
+    last = { width: probe.info.width, size: probe.data.length };
   }
 
   if (best) return best;
@@ -729,6 +740,7 @@ export async function handler(event = {}) {
     return createResponse(200, "bandwidth-hero-proxy", {
       "content-type": TEXT_CONTENT_TYPE,
       "cache-control": "public, max-age=300",
+      ...QUERY_VARIANCE_HEADERS,
     });
   }
 
