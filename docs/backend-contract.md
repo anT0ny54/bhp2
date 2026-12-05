@@ -7,6 +7,7 @@
 | 2.2.26 | 1 | Stable |
 | 2.2.27 | 1 | Stable |
 | 2.2.28 | 1 | Stable |
+| 2.2.29 | 1 | Stable |
 
 ## Endpoint
 
@@ -36,15 +37,17 @@ The image URL is read from the raw query string:
 - **Unencoded legacy** (value starts with `http://` or `https://`): the image
   URL's own query string leaked into the outer one, so the value is taken
   verbatim up to the first proxy parameter (`&quality=`, `&l=`, `&bw=`,
-  `&jpeg=`, `&max_width=`). All successful image responses use the same
-  `Netlify-Vary: query` cache instruction, which includes these legacy keys.
+  `&jpeg=`, `&max_width=`). The complete query is included in the cache key,
+  including these legacy keys.
 
+Every `/api/index` response uses the same `Netlify-Vary: query` selector,
+including the no-URL handshake, method errors, preflights and image errors.
 A request without `url` is the legacy handshake: `200` with the plain-text body
 `bandwidth-hero-proxy` and `Cache-Control: public, max-age=300`.
 
 Non-numeric `quality`/`max_width` values fall back to their defaults; numeric
 values are clamped (`quality` 1–100, `max_width` 0–8192). `quality=0`
-clamps to 1 — a present value is never mistaken for an absent one. An empty
+clamps to 1 — a present value is never mistaken for an absent one. An empty or whitespace-only
 `quality=` counts as absent, so the legacy `l` alias still applies.
 
 ## Limits
@@ -113,7 +116,7 @@ uses the telemetry headers for statistics.
 HTTP/1.1 200 OK
 Content-Type: image/webp
 X-BH-Backend: bandwidth-proxy-2
-X-BH-Version: 2.2.28
+X-BH-Version: 2.2.29
 X-BH-Api: 1
 X-BH-Features: webp,grayscale,maxwidth,stats
 X-BH-Original-Size: <bytes>
@@ -124,13 +127,17 @@ X-Compressed-Size: <bytes>
 X-Bytes-Saved: <bytes>
 ```
 
-When `jpeg=1` is requested and the source is multi-frame (any raster
-format: GIF/WebP/TIFF/APNG/animated AVIF/HEIF — every `jpeg=1` source is
-probed for `metadata.pages` regardless of Content-Type), the original
-animated bytes are returned unmodified, because JPEG cannot carry
-animation. `bw` and `max_width` are not applied on this path, since the bytes are
-returned as they are; WebP output applies both. If those bytes exceed the 4.3 MB response target, the request fails
-with `413` rather than producing a response Netlify would reject.
+When `jpeg=1` is requested and the accepted source is multi-frame (any
+raster format: GIF/WebP/TIFF/APNG/animated AVIF/HEIF), the original animated
+bytes are returned unmodified, because JPEG cannot carry animation. The proxy
+probes accepted upstream responses whose Content-Type is absent, `image/*`, or
+`application/octet-stream`, detecting `metadata.pages` from the bytes rather
+than trusting the MIME label. Explicit non-image Content-Type values are
+rejected with `415` before the body is read. `bw` and `max_width` are not
+applied on the animated passthrough path, since the bytes are returned as they
+are; WebP output applies both. If the accepted bytes exceed the 4.3 MB response
+target, the request fails with `413` rather than producing a response Netlify
+would reject.
 
 For WebP output, if compression would make the representation larger, the
 original image bytes are returned instead and compressed/original size are
@@ -157,7 +164,16 @@ Access-Control-Allow-Headers: Content-Type
 Access-Control-Max-Age: 86400
 Access-Control-Expose-Headers: X-BH-Backend, X-BH-Version, X-BH-Api, X-BH-Features, X-BH-Original-Size, X-BH-Compressed-Size, X-BH-Bytes-Saved, X-Original-Size, X-Compressed-Size, X-Bytes-Saved
 Cross-Origin-Resource-Policy: cross-origin
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Permissions-Policy: camera=(), microphone=(), geolocation=()
 ```
+
+The last four are the security headers. Function responses set them through
+`util/headers.js`; the site-wide `[[headers]]` block in `netlify.toml` applies
+the same values to static pages only. Netlify does not apply that block to
+function responses. A test in `tests/health.test.js` keeps both policies in step.
 
 `Access-Control-Expose-Headers` lists the telemetry headers shown above.
 Without it, a caller that is subject to CORS (a web page, or a content script
@@ -180,14 +196,14 @@ a broken deployment is diagnosable from the response body.
 |---:|---|
 | 200 | Image, or the handshake when `url` is absent |
 | 204 | CORS preflight (`OPTIONS`) |
-| 400 | `url` is not a valid HTTP/HTTPS URL |
+| 400 | `url` is not a valid HTTP/HTTPS URL, or it contains credentials (`user:pass@host`) |
 | 403 | `url` is a literal private/local host, a hostname resolved to a private address, or a redirect led to a private address |
 | 405 | Method other than `GET`/`OPTIONS` (`Allow: GET, OPTIONS`) |
 | 413 | Source above 15 MiB or above the 6 MP decoding limit, optimized output cannot fit the response target within the fallback-encode limit, or original bytes above the target would have to be returned unmodified |
-| 415 | Upstream explicitly returned a non-image `Content-Type` |
+| 415 | Upstream explicitly returned a non-image `Content-Type` other than generic `application/octet-stream` (which is checked against the actual bytes by Sharp) |
 | 4xx/5xx | Upstream error statuses are passed through |
 | 500 | Other processing failure (for example, undecodable image data) |
-| 502 | DNS failure, upstream connection failure `[<code>]`, invalid redirect, an empty upstream body, a `Content-Encoding` other than `identity`, or an upstream non-success status outside 400–599 (including non-redirect 3xx responses) |
+| 502 | DNS failure, upstream connection failure `[<code>]`, invalid redirect (including one whose `Location` carries credentials), an empty upstream body, a `Content-Encoding` other than `identity`, or an upstream non-success status outside 400–599 (including non-redirect 3xx responses) |
 | 503 | Sharp is unavailable on the runtime |
 | 504 | Upstream deadline or socket inactivity timeout (including a body that stalls mid-download), Sharp processing timeout, or request budget exhausted before a fitting output was found |
 | 508 | More than 5 redirects |
@@ -195,6 +211,9 @@ a broken deployment is diagnosable from the response body.
 ## Security
 
 - Only HTTP and HTTPS URLs are accepted.
+- URLs with embedded credentials (`user:pass@host`) are refused with `400`, and a redirect whose
+  `Location` adds them is a `502`. Credentials are therefore never sent upstream as an
+  `Authorization` header and never stored in the public CDN cache key.
 - `localhost`, every `*.localhost` name (RFC 6761), loopback, RFC1918, link-local, CGNAT, multicast and other private
   or special-purpose address ranges are rejected; see
   [Address policy](#address-policy) for the exact ranges.
@@ -296,11 +315,15 @@ Netlify-Vary: query
 Vary: Referer, DNT
 ```
 
-Every successful image response uses the same `Netlify-Vary: query` instruction.
-The complete query string is part of the cache key so unencoded legacy URLs,
-whose own parameters (for example `w` and `h`) leak into the proxy query, cannot
-collide with another upstream image. Keeping this instruction constant also
-avoids cache-key drift between encoded and legacy clients. Image-endpoint errors
+Every response from `/api/index` returns the same `Netlify-Vary: query`
+instruction, including the handshake, preflight, method errors and image
+errors. Netlify requires a URL to keep the same `Netlify-Vary` selector across
+all responses; otherwise, the first cached response's selector takes
+precedence. The complete query string is part of the cache key so unencoded
+legacy URLs, whose own parameters (for example `w` and `h`) leak into the proxy
+query, cannot collide with another upstream image. Only successful image
+responses use the public browser/CDN cache policy shown above. The handshake
+uses `Cache-Control: public, max-age=300`; all endpoint errors and preflights
 use `private, no-store`.
 
 `Referer` (kept for hotlink protection) and `DNT` are forwarded upstream and can
@@ -313,6 +336,13 @@ The upstream `Accept`, `User-Agent` and `Accept-Language` remain fixed and do
 not need to vary the cache key.
 
 ## Netlify deployment
+
+The static build command (`node scripts/build-site.mjs`) recreates `dist/` and
+copies only `index.html`, `site.css` and `site.js`. Netlify publishes `dist/`,
+not the repository root, so function source, tests, documentation and dependency
+manifests are not included in the static site. Keep the public asset allowlist
+in the build script explicit and update `tests/deploy.test.js` when the site
+assets change.
 
 The project uses esbuild bundling and explicitly externalizes Sharp. `netlify.toml`
 includes only `node_modules/sharp` and the Linux x64 native packages
