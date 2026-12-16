@@ -27,13 +27,19 @@ const DETECTED_IMAGE_TYPES = Object.freeze({
 // returns original bytes, and it is not limited to this list.
 const BROWSER_SAFE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"]);
 
+// Generic "unknown binary" labels. Storage backends put them on valid image
+// bytes when no Content-Type was set (binary/octet-stream is S3's historical
+// default), and browsers still display such images. The bytes are therefore
+// identified by Sharp instead of the label being trusted or refused with 415.
+const GENERIC_BINARY_TYPES = new Set(["application/octet-stream", "binary/octet-stream"]);
+
 const DEFAULT_QUALITY = 60;
 const DEFAULT_MAX_WIDTH = 0;
 const FETCH_TIMEOUT_MS = 8_000;
-// Socket inactivity timeout, deliberately shorter than the shared 8 s
-// deadline so slow-drip protection between bytes fires BEFORE the deadline.
-// It aborts the same controller as the deadline, so both report 504.
-const SOCKET_INACTIVITY_TIMEOUT_MS = 5_000;
+// Both connection establishment and connected-socket inactivity use this
+// threshold. The former needs its own timer: ClientRequest.setTimeout() only
+// starts after the socket connects. Both abort the shared controller (504).
+const SOCKET_TIMEOUT_MS = 5_000;
 const MAX_REDIRECTS = 5;
 // Only these HTTP statuses define automatic redirects. Other 3xx responses
 // (notably 300 and 304) are not redirect instructions, even with Location.
@@ -110,7 +116,7 @@ const TEXT_ERROR_HEADERS = Object.freeze({
 // Nothing in the request path can modify this; only configureForTests() can.
 const DEFAULT_SETTINGS = Object.freeze({
   fetchTimeoutMs: FETCH_TIMEOUT_MS,
-  socketTimeoutMs: SOCKET_INACTIVITY_TIMEOUT_MS,
+  socketTimeoutMs: SOCKET_TIMEOUT_MS,
   maxImageBytes: MAX_IMAGE_BYTES,
   maxOutputBytes: MAX_FUNCTION_OUTPUT_BYTES,
   requestBudgetMs: REQUEST_BUDGET_MS,
@@ -264,9 +270,9 @@ function buildUpstreamHeaders(eventHeaders) {
 // The pinned lookup only ever answers with the addresses that
 // resolveAndValidateRemoteUrl already checked.
 //
-// Both the shared deadline and the socket inactivity timer go through the
-// same controller, so a stall before headers, between bytes or mid-body is
-// always classified the same way (504).
+// The shared deadline, connection-establishment watchdog and connected-socket
+// inactivity timer all abort the same controller, so stalls before headers,
+// during connection setup or mid-body are consistently classified as 504.
 function requestPinned(target, upstreamHeaders, lookup, controller, socketTimeoutMs) {
   return new Promise((resolve, reject) => {
     const { signal } = controller;
@@ -277,36 +283,74 @@ function requestPinned(target, upstreamHeaders, lookup, controller, socketTimeou
     }
     const transport = target.protocol === "https:" ? https : http;
     let request;
-    // The listener is removed when the exchange finishes, not only when it
-    // fires; the response "close" event covers normal body completion AND any
-    // mid-body destroy(), so the deadline stays armed for the whole download.
+    let connectionTimer;
+    const clearConnectionTimer = () => {
+      if (connectionTimer !== undefined) {
+        clearTimeout(connectionTimer);
+        connectionTimer = undefined;
+      }
+    };
+    // The listener and both timers are removed when the exchange finishes, not
+    // only when they fire. Response "close" covers normal body completion AND
+    // a mid-body destroy(), so the shared deadline stays armed for the download.
     const onAbort = () => request.destroy(signal.reason);
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      clearConnectionTimer();
+    };
 
     try {
-      request = transport.get(target, {
+      // Use request()+end() so all listeners and the connect watchdog are in
+      // place before Node starts opening the socket.
+      request = transport.request(target, {
         lookup,
         headers: upstreamHeaders,
         // Fresh socket per hop; nothing pooled, nothing to leak or keep warm.
         agent: false,
-      }, (response) => {
+      });
+      request.once("socket", (socket) => {
+        // ClientRequest.setTimeout() is only applied after the socket connects.
+        // Keep a separate watchdog running until TCP (HTTP) or TLS (HTTPS)
+        // establishment completes, otherwise a black-holed connect waits for
+        // the longer shared fetch deadline instead of the socket threshold.
+        if (target.protocol === "https:") {
+          // agent:false guarantees a fresh TLS socket, so its handshake event
+          // follows this assignment; TCP connect alone is not TLS readiness.
+          socket.once("secureConnect", clearConnectionTimer);
+        } else if (socket.connecting) {
+          socket.once("connect", clearConnectionTimer);
+        } else {
+          clearConnectionTimer();
+        }
+      });
+      request.once("response", (response) => {
+        clearConnectionTimer();
         response.once("close", cleanup);
         resolve(response);
       });
+      signal.addEventListener("abort", onAbort, { once: true });
+      request.on("error", (error) => {
+        cleanup();
+        reject(error);
+      });
+      // After connection, this inactivity timeout resets on socket activity.
+      request.setTimeout(socketTimeoutMs, () => {
+        controller.abort(createTimeoutError("Upstream socket timed out."));
+      });
+      // Start before end() can create/assign the socket. This covers a TCP
+      // connect or TLS handshake that never completes; the global deadline
+      // still bounds DNS and every hop as well.
+      if (socketTimeoutMs > 0) {
+        connectionTimer = setTimeout(
+          () => controller.abort(createTimeoutError("Upstream connection timed out.")),
+          socketTimeoutMs,
+        );
+      }
+      request.end();
     } catch (error) {
-      reject(error);
-      return;
-    }
-
-    signal.addEventListener("abort", onAbort, { once: true });
-    request.on("error", (error) => {
       cleanup();
       reject(error);
-    });
-    // Resets on activity, so a slow-drip upstream cannot stall between bytes.
-    request.setTimeout(socketTimeoutMs, () => {
-      controller.abort(createTimeoutError("Upstream socket timed out."));
-    });
+    }
   });
 }
 
@@ -358,8 +402,8 @@ async function fetchImage(eventHeaders, initialUrl) {
     () => controller.abort(createTimeoutError("Upstream image request timed out.")),
     fetchTimeoutMs,
   );
-  // Tests shrink fetchTimeoutMs below the production inactivity timeout; the
-  // socket timer must never outlive the shared deadline it backs up.
+  // Cap each connection/inactivity threshold at the configured fetch limit;
+  // the independent shared deadline still includes DNS and all redirect hops.
   const socketTimeoutMs = Math.min(socketTimeoutSetting, fetchTimeoutMs);
 
   try {
@@ -414,13 +458,14 @@ async function fetchImage(eventHeaders, initialUrl) {
         .trim()
         .toLowerCase();
 
-      // CDNs may label valid image bytes as application/octet-stream. Let Sharp
-      // identify that generic binary payload from its bytes; reject explicit
-      // non-image types before downloading the body.
+      // CDNs and object stores may label valid image bytes with a generic
+      // binary type (GENERIC_BINARY_TYPES). Let Sharp identify that payload
+      // from its bytes; reject explicit non-image types before downloading
+      // the body.
       if (
         contentType &&
         !contentType.startsWith("image/") &&
-        contentType !== "application/octet-stream"
+        !GENERIC_BINARY_TYPES.has(contentType)
       ) {
         upstream.destroy();
         throw createHttpError(415, `Upstream returned a non-image response (${contentType}).`);
@@ -443,9 +488,9 @@ async function fetchImage(eventHeaders, initialUrl) {
       return { buffer, contentType, headers: upstream.headers };
     }
   } catch (error) {
-    // The controller is aborted by the deadline AND by the socket inactivity
-    // timer. A destroyed socket can surface as a plain ECONNRESET ("aborted"),
-    // so the controller's own state is the reliable timeout signal.
+    // The controller is aborted by the shared deadline, connection watchdog
+    // or connected-socket inactivity timer. A destroyed socket can surface as
+    // a plain ECONNRESET ("aborted"), so signal state is the reliable timeout.
     if (controller.signal.aborted && !Number.isInteger(error?.statusCode)) {
       throw createHttpError(504, "Upstream image request timed out.");
     }
@@ -497,12 +542,28 @@ async function createSharpPipeline(input, animated) {
 
 // Header-only probe, done once per request. Its result drives the animated
 // passthrough, the original-bytes media type and the WebP encoder options.
-// It also runs the pixel-limit check before any decode, with the same options
-// the encoders use. Sharp reports an oversized input as a plain Error; that is
-// the client's input being too large (413), not a server failure (500).
+// metadata() does not decode pixels, so enforce the aggregate (vertically
+// stacked) dimensions here as well as keeping Sharp's decode-time limit below.
+// This is essential for the animated JPEG passthrough, which returns before
+// any pixel decode. Sharp reports decode-limit failures as a plain Error; that
+// is oversized client input (413), not a server failure (500).
 async function probeImage(buffer) {
   try {
-    return await (await createSharpPipeline(buffer, true)).metadata();
+    const metadata = await (await createSharpPipeline(buffer, true)).metadata();
+    const { width, height } = metadata;
+    // Sharp reports multi-frame inputs as one vertically-stacked image, so
+    // width * height counts every frame. Divide instead of multiplying to
+    // avoid precision loss for untrusted, unusually large dimensions.
+    if (
+      Number.isSafeInteger(width) && Number.isSafeInteger(height) &&
+      width > 0 && height > 0 && width > MAX_INPUT_PIXELS / height
+    ) {
+      throw createHttpError(
+        413,
+        `The source image exceeds the ${MAX_INPUT_PIXELS / 1_000_000} MP decoding limit.`,
+      );
+    }
+    return metadata;
   } catch (error) {
     if (/exceeds pixel limit/i.test(String(error?.message || ""))) {
       const tooLarge = createHttpError(
