@@ -9,68 +9,63 @@ Only the latest release and its most recent modification log are kept here.
 Releases before 2.2.25 are not recorded here; their history is available in
 the git log and is deliberately not reconstructed from memory.
 
-## [2.2.29]
+## [2.2.30]
 
-Latest modification log: repository review pass covering dead code, conflicts,
-bugs and optimization opportunities. The project release remains **2.2.29**; no
-project version or next-version value was changed, and no dependency was added,
-removed or updated.
+Latest modification log: full-source review of `bhp2-main.zip` on 2026-12-16.
+No version bump: the release stays at **2.2.30** (patch level, API level 1).
+This review changed no code, configuration, dependency or API surface; only
+`README.md` and this file were updated.
 
-### Fixed
+### Release 2.2.30
 
-- `getQualityParameter` treated a `null` `quality` as present, so it shadowed the
-  legacy `l` alias and the request silently used the default quality (60). A
-  `null` (or `undefined`) `quality` now falls through to `l`, as the code comment
-  and the README already described. Netlify never sends null query values, so
-  production traffic is unaffected. A new assertion in the existing legacy-alias
-  test in `tests/index.test.js` fails on the previous code and passes on this one.
-- `README.md`: the `tests/index.test.js` suite description repeated "method
-  handling" and "invalid URL"; the duplicates are removed and the null case is
-  documented.
+- Valid image bytes labelled `binary/octet-stream` were refused with `415`,
+  while the same bytes labelled `application/octet-stream` were accepted. Both
+  generic labels are now handled the same way (`GENERIC_BINARY_TYPES` in
+  `functions/index.js`; case-insensitive, parameters ignored). Explicit
+  non-image types such as `text/html` are still rejected with `415`.
+- `tests/integration.test.js` covers `application/octet-stream`,
+  `binary/octet-stream` and a mixed-case label with a parameter.
+- `docs/backend-contract.md` and `README.md` list both generic binary types.
 
-### Reviewed and not changed
+### Review scope and findings
 
-- Source review: every shipped file was read (`functions/`, `util/`, `site.js`,
-  `site.css`, `index.html`, `scripts/`, `netlify.toml`, `package.json`, the
-  workflows, `dependabot.yml`, every test file, `docs/backend-contract.md`,
-  `README.md`).
-- Dead-code scan: a mechanical scan of every module-level declaration, CSS class
-  selector and HTML id found no unused code. Two exports are used only by tests,
-  `resetConfigForTests` and `isPrivateIp`; they are the documented test seams and
-  were kept.
-- Resolver seam: `fetchImage` resolves every hop through `settings.resolveRemoteUrl`,
-  so the pinned test resolver used by the integration suite is effective. This
-  was checked by running the handler with an injected resolver.
-- Documentation against code: release number, test totals (63 fast, 53
-  integration, 116 overall), the 32 `yarn.lock` entries, the nine syntax-checked
-  files, status codes, limits and headers in the contract agree with the
-  implementation.
-- Optimization: none applied. The candidates reviewed (the probe and encode each
-  creating a Sharp pipeline, the per-call filtering of the fallback width ladder,
-  and regenerating the same animated fixture across integration tests) are either
-  deliberate, documented trade-offs or save negligible time. The project rule is
-  to benchmark before optimizing, and Sharp could not be run here to benchmark.
+- Read all 34 project files in full, including the complete `yarn.lock`
+  (32 entries, all consistent with the pins in `package.json`).
+- Dead or redundant code: none. Every top-level declaration in the 17
+  JavaScript and ES-module files (178 in total) is referenced, and every
+  import binding is used. The exported `isPrivateIp` is a deliberate test hook
+  used by `tests/address-policy.test.js`, so it stays.
+- Conflicts: none. `package.json`, `.nvmrc`, `netlify.toml`, the three workflows,
+  `dependabot.yml`, `util/version.js`, `docs/backend-contract.md` and the
+  numbers in `README.md` (timeouts, redirect, size and pixel limits, status
+  codes, cache headers, test counts, lockfile entries) agree with each other and
+  with the code constants.
+- Bugs: none reproduced. Probes against a loopback upstream confirmed that PNG
+  and JPEG sources are compressed as documented, and that undecodable bytes
+  under a generic label return the documented `500`. The Sharp build in use
+  cannot decode PDF, so PDF bytes are not converted.
+- Optimization: none applied. The remaining per-request cost is Sharp decode
+  and encode. The project's policy is to benchmark before changing anything,
+  and this review did not run a benchmark, so no speed-up is claimed.
 
 ### Verification
 
-- `test:fast`: 63 of 63 passed, run in this review environment on the five
-  network-free suites (`index`, `health`, `address-policy`, `site`, `deploy`).
-- The package's `validate` syntax checks passed on all nine shipped JavaScript and
-  MJS files, and the test files parse.
-- The new `null` assertion was confirmed to fail on the previous code.
-- Not run here: `test:integration` (`compress` and `integration` suites). Sharp is
-  not installed in this environment and it has no network access. These suites
-  and `yarn run check` must run in CI with a project-local
-  `yarn install --frozen-lockfile` before release. The `null` change is not on any
-  Sharp code path.
+- Node.js v22.23.5 (the version in `.nvmrc`) on Linux x64, glibc 2.39.
+- Yarn Classic 1.22.22 (the `packageManager` version):
+  `yarn install --frozen-lockfile --ignore-scripts`, which installed Sharp
+  0.35.6 and its native `@img` packages from the lockfile (no symlink).
+- `yarn run check`: passed (exit 0).
+  - `validate`: every shipped JavaScript file and build or pin script parses.
+  - `check:sharp-pins`: "Sharp 0.35.6 pins match package.json; @img/sharp-linux-x64
+    and @img/sharp-libvips-linux-x64 are installed at the required versions."
+  - `test:fast`: 63 of 63 passed.
+  - `test:integration`: 56 of 56 passed, against the real pinned Sharp.
 
-### Not verified here
+### Not verified
 
-- `yarn install --frozen-lockfile` and `yarn run check` were not run, because
-  Yarn Classic and network access are not available in this environment.
-- The GitHub Actions versions (`actions/checkout@v7`, `actions/setup-node@v7`,
-  `peter-evans/create-pull-request@v8`), and the packaging of Sharp's transitive
-  runtime dependencies in the Netlify function, could not be checked offline.
-  Confirm both on the next CI run and on a Deploy Preview.
-- `/api/health` returns Sharp's load error text, which can include module paths.
-  This is intentional for diagnostics and was left unchanged.
+- A live Netlify deployment bundle, real production latency and cold-start
+  time, peak memory and concurrent-load behaviour.
+- Real internet upstreams, real HTTPS and IPv6 connectivity, and behaviour on
+  ARM64 or musl hosts.
+- How real CDNs and object stores label their images beyond the documented
+  `binary/octet-stream` default.

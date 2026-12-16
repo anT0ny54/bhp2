@@ -14,8 +14,13 @@ page loads. It ships with a mobile-friendly diagnostics page (`index.html` +
 📋 **Changelog:** [CHANGELOG.md](CHANGELOG.md) ·
 **API contract:** [docs/backend-contract.md](docs/backend-contract.md)
 
-The current release is **2.2.29** (see the
-[changelog](CHANGELOG.md) for what each release changed).
+The current release is **2.2.30** (see the
+[changelog](CHANGELOG.md) for the latest modification log). The latest
+full-source review (2026-12-16) read all 34 project files and found no dead
+code, configuration conflict or reproducible defect, so no code changed. The
+full `yarn run check` gate passed against the pinned Sharp 0.35.6 on Linux x64
+(119 tests: 63 fast, 56 integration). The verification limits are recorded in
+the changelog.
 
 ---
 
@@ -30,34 +35,45 @@ The current release is **2.2.29** (see the
   enlarges)
 - **EXIF auto-orientation**; metadata is stripped from re-encoded output
 - **Animated-image passthrough**: when JPEG output is requested, multi-frame
-  sources (GIF/WebP/TIFF/APNG/animated AVIF/HEIF) are returned untouched. For
-  `jpeg=1`, the proxy probes accepted upstream responses whose Content-Type is
-  absent, `image/*`, or `application/octet-stream`, detecting multiple frames
-  from the bytes rather than trusting the MIME label. Explicit non-image
+  sources (GIF/WebP/TIFF/APNG/animated AVIF/HEIF) are returned untouched. The
+  6 MP input-pixel cap counts every frame and is checked from aggregate,
+  vertically stacked dimensions by a metadata-only probe before this no-decode
+  passthrough; Sharp's decode-time limit remains enabled as a second guard on
+  decoded paths. For `jpeg=1`, the proxy
+  probes accepted upstream responses whose Content-Type is
+  absent, `image/*`, or a generic binary type (`application/octet-stream` or
+  `binary/octet-stream`), detecting multiple frames from the bytes rather than
+  trusting the MIME label. Explicit non-image
   Content-Type values are rejected with `415` before the body is read. If the
   accepted bytes exceed the 4.3 MB response target, the request fails with a
   clear `413` instead of an opaque gateway error. `bw` and `max_width` are not
   applied to this passthrough, because the bytes are returned unchanged. WebP
   output keeps animation and applies both.
 - **Never-enlarge guarantee (WebP output)**: if the WebP encoding would be
-  larger than the source, the original bytes are returned instead, but only
-  when they are a format every Chromium browser displays (JPEG, PNG, GIF,
-  WebP, AVIF) **and** already match the request (displayed width no wider than
+  equal to or larger than the source (including an exact size tie), the original
+  bytes are returned instead, but only when they are a format every Chromium
+  browser displays (JPEG, PNG, GIF, WebP, AVIF) **and** already match the
+  request (displayed width no wider than
   `max_width` — measured after EXIF rotation, so a portrait-stored photo that
   displays as landscape is judged by its landscape width — and already
   grayscale when `bw=1`). The media type is detected from the bytes,
   not trusted from the upstream `Content-Type`. Other formats (TIFF, HEIC,
-  JPEG XL, SVG) are always served as WebP. Explicit `jpeg=1` requests stay
-  JPEG even when larger
-- **Generic binary image sources**: `application/octet-stream` responses are passed
-  to Sharp for byte-based format detection; explicit non-image `Content-Type`
+  JPEG XL, SVG) are always served as WebP. When the original cannot be returned
+  because it does not satisfy the requested format, width, or grayscale
+  constraints, the WebP result is returned even if it is larger. Explicit
+  `jpeg=1` requests stay JPEG even when larger.
+- **Generic binary image sources**: `application/octet-stream` and
+  `binary/octet-stream` (S3's historical default label for objects stored
+  without a Content-Type, which browsers still display) responses are passed to
+  Sharp for byte-based format detection; explicit non-image `Content-Type`
   values are still rejected with `415`.
 - **Tolerant decoding**: truncated or slightly corrupt images are still
   compressed (`failOn: "none"`) instead of failing and forcing the client to
   download the full original; non-image data still fails
 - **Adaptive output fallback**: to stay under Netlify's 6 MB buffered response
-  limit (4.3 MB binary safety target), one lower-quality encode is tried,
-  then narrower widths chosen by a size model (size ∝ width^k, re-fitted from
+  limit (4.3 MB binary safety target), one lower-quality encode is tried when
+  the requested quality is above its codec floor (WebP 10; JPEG 20), then
+  narrower widths are chosen by a size model (size ∝ width^k, re-fitted from
   each measurement). At most 5 fallback encodes run, and none starts after
   the 20 s request budget (`504`), measured with a monotonic clock so system
   clock adjustments cannot extend or prematurely expire the fallback window.
@@ -97,11 +113,12 @@ The current release is **2.2.29** (see the
   upstream deadline or Sharp processing timeout returns `504`; and the
   diagnostics page shows the server's error message
 - **Upstream limits**: 8 s total fetch timeout (one deadline for DNS
-  resolution, TCP connection establishment, all redirect hops and the body
-  download; a stalled resolver is abandoned at the deadline and no request
-  starts after it), 5 s connected-socket inactivity timeout (starts after the
-  TCP socket connects and resets on activity; the shared 8 s deadline also
-  covers DNS and connection setup), 15 MiB input, 6 MP input pixels (all frames
+  resolution, TCP/TLS connection establishment, all redirect hops and the
+  body download; a stalled resolver is abandoned at the deadline and no request
+  starts after it), plus a 5 s connection-establishment watchdog (through TCP
+  `connect` or TLS `secureConnect`) and a 5 s connected-socket inactivity
+  timeout (Node's `ClientRequest.setTimeout()`, reset by socket activity; both
+  abort the same controller with `504`), 15 MiB input, 6 MP input pixels (all frames
   counted together for animated input; an image above it returns `413`)
 - **Upstream request headers**: fixed `Accept`, `User-Agent` and
   `Accept-Language` headers (never the client's, so a CDN that negotiates or
@@ -192,12 +209,15 @@ Full contract (status codes, limits, headers):
 
 - **Node.js** ≥ 22.13.0 (`engines` in `package.json`); the root `.nvmrc` is
   the single version source (currently **22.23.5**). Netlify reads it for
-  builds, and both GitHub Actions workflows consume it through
-  `node-version-file`. Avoid adding competing `NODE_VERSION` or
-  `node-version` pins. Netlify Functions use the same Node.js major version
-  as the build.
+  builds, and the CI and Update Yarn lockfile workflows consume it through
+  `node-version-file` (the Keep Fork Alive workflow does not use Node.js).
+  Avoid adding competing `NODE_VERSION` or `node-version` pins. Netlify
+  Functions use the same Node.js major version as the build.
 - **Yarn Classic** 1.22.22 (`packageManager`; the repository's `yarn.lock` is
-  the authoritative lockfile)
+  the authoritative lockfile). Install and run every script with Yarn only:
+  npm does not read `yarn.lock` and would re-resolve transitive dependencies
+  such as `semver` and `detect-libc`, so the installed set would no longer be
+  the one the lockfile pins.
 - **Runtime dependency** (exact-pinned): `sharp` 0.35.6, plus its native
   Linux x64/arm64 `@img` packages as `optionalDependencies` (these must stay
   enabled during installation). The current native libvips pins are 1.3.5 for
@@ -228,14 +248,18 @@ Full contract (status codes, limits, headers):
 ## 🧪 Testing
 
 ```bash
-yarn install --frozen-lockfile  # installs the exact dependency versions in yarn.lock
-yarn test                  # all 116 tests across the seven checked-in suites
+yarn install --frozen-lockfile --ignore-scripts  # same install policy as CI; optional native packages stay enabled
+yarn test                  # all 119 tests across the seven checked-in suites
 yarn test:fast             # 63 network-free tests (including the static publish allowlist)
-yarn test:integration      # 53 Sharp/loopback tests (compression + request integration)
+yarn test:integration      # 56 Sharp/loopback tests (compression + request integration)
 yarn run check             # full local gate (syntax check of every shipped JS file and build/pin script + Sharp native-pin check + all tests)
 ```
 
-The 53 integration-test total includes three width-cap boundary cases generated
+The install command mirrors CI: it preserves the exact lockfile and skips
+third-party lifecycle scripts without disabling optional dependencies, which
+Sharp uses to install its platform-specific native binaries.
+
+The 56 integration-test total includes three width-cap boundary cases generated
 at runtime; it is not simply the number of statically declared test blocks. The
 table below describes what each suite covers. `tests/health.test.js` checks
 that every test file is wired into the package scripts, and that `CHANGELOG.md`
@@ -248,12 +272,13 @@ added or removed.
 > built-in Yarn Classic command (lockfile integrity check) and takes precedence
 > over the script. The fast suite alone is only a partial check: it deliberately
 > does not exercise Sharp's real decoder or encoder. Run the full gate after
-> `yarn install --frozen-lockfile`.
+> `yarn install --frozen-lockfile --ignore-scripts`, using Yarn Classic and the Node.js version
+> pinned in `.nvmrc`.
 
 > [!NOTE]
 > The compression and integration suites exercise Sharp's actual decoder and
 > encoder, including multi-frame fixtures. Run them after a project-local
-> `yarn install --frozen-lockfile` so the native binaries being tested match the
+> `yarn install --frozen-lockfile --ignore-scripts` so the native binaries being tested match the
 > deployment pins. A globally installed or manually symlinked Sharp may allow
 > the tests to run, but it is only a compatibility smoke test—not pinned
 > dependency verification. Use `yarn run check` for the release gate. Multi-frame
@@ -266,7 +291,7 @@ added or removed.
 
 CI (`.github/workflows/ci.yml`) runs `yarn run check` on every pull request,
 on pushes to `main`, and on manual `workflow_dispatch`, using the Node.js
-version in `.nvmrc` and `yarn install --frozen-lockfile`.
+version in `.nvmrc` and `yarn install --frozen-lockfile --ignore-scripts`.
 
 The manual **Update Yarn lockfile** workflow opens its PR with the
 `LOCKFILE_PR_TOKEN` secret when it is set (a fine-grained PAT or GitHub App
@@ -279,15 +304,16 @@ Suites:
 | File | Scope |
 |---|---|
 | `tests/index.test.js` | Sharp timeout-message classification (including libvips' bare `timeout` token), cacheable handshake, one consistent `Netlify-Vary: query` selector across handshake, method rejection, preflight, invalid URL, private-host and credential responses, literal private-host rejection, shared response headers, integer query parsing, the absent (empty, whitespace-only or null) `quality` fall-through to the legacy `l` alias, fallback-quality calculation, fallback-width generation, raw-query URL extraction (encoded, legacy unencoded, absent), `*.localhost` rejection, the legacy `1.1.x.x/bmi/` URL unwrap, and the rule for when the original may replace WebP output (including EXIF-rotated and multi-frame widths), and rejection of URLs that carry credentials with `400` before any DNS or socket work. No network or Sharp encoding. |
-| `tests/health.test.js` | `/api/health`, method handling, consistency of release version, API level, and feature metadata across `package.json`, `util/version.js`, `docs/backend-contract.md`, the release named in `README.md` and the newest `CHANGELOG.md` entry, a guard that all four site-wide security headers in `netlify.toml` match `util/headers.js`, a guard that every header `util/headers.js` sends is documented in the backend contract, a guard that every `tests/*.test.js` file is listed exactly once in the `test:fast` or `test:integration` script (the scripts name files explicitly, so an unlisted suite would silently never run), and a guard that Netlify plus both GitHub Actions workflows use the single Node.js version in `.nvmrc` without a competing `NODE_VERSION` override. |
+| `tests/health.test.js` | `/api/health`, method handling, consistency of release version, API level, and feature metadata across `package.json`, `util/version.js`, `docs/backend-contract.md`, the release named in `README.md` and the newest `CHANGELOG.md` entry, a guard that all four site-wide security headers in `netlify.toml` match `util/headers.js`, a guard that every header `util/headers.js` sends is documented in the backend contract, a guard that every `tests/*.test.js` file is listed exactly once in the `test:fast` or `test:integration` script (the scripts name files explicitly, so an unlisted suite would silently never run), and a guard that Netlify plus the CI and Update Yarn lockfile workflows use the single Node.js version in `.nvmrc` without a competing `NODE_VERSION` override. |
 | `tests/address-policy.test.js` | Every CIDR in both address-policy tables at its boundaries, globally reachable IANA exceptions inside broader parent ranges and their blocked neighbours, IPv6 global-unicast edges, special-purpose fixtures, embedded-IPv4 forms, table-overlap checks, malformed-address rejection, a hostname's DNS answer (mocked `dns.lookup`) pinned exactly when every address is public and rejected with 403 when any address is private, pinned DNS lookup family filtering for single and `all` results (including family mismatch errors), public IP literals being pinned directly (no DNS) while the shared deadline still applies, and a DNS answer with no addresses being reported as a 502 resolution failure rather than a 403 private host. |
 | `tests/deploy.test.js` | Runs the static build, checks Netlify publishes `dist/`, verifies the output contains exactly `index.html`, `site.css` and `site.js`, confirms each asset is copied unchanged, proves stale files are removed before publishing, and safely restores any `dist/` output that existed before the test. |
 | `tests/site.test.js` | The diagnostics page (`site.js`) evaluated in a `node:vm` context with a minimal fake DOM and a scripted `fetch`, with timers shortened (8 s health/handshake deadlines and a 30 s image-check deadline): a healthy run, verification that the image-check deadline outlasts the server's nominal no-queue request path, strict validation of all three image-size telemetry headers and their arithmetic consistency, a failing health check skipping the rest, a successful image response whose body, CORS header or image-validation telemetry fails its check reported as unexpected rather than as an HTTP status, a handshake timeout after a Sharp failure reported on the handshake rather than skipped, a healthy proxy without Sharp being badged as failed rather than online, a handshake HTTP error after a Sharp failure being badged the same way as a handshake timeout, the server's error message being shown, API-handshake and Cache-Control policy failures reflected in the top-level badge, and response bodies that stall after the headers (handshake and health) ending as a timeout with the button re-enabled, plus a WCAG AA contrast check (4.5:1) of every text colour (body, muted, accent, status and primary-button text) against each surface it is drawn on, in both the dark and light themes, copy-feedback timer reset on repeated clicks, and protection against out-of-order clipboard completions and stale reset callbacks. No browser, no network. |
 | `tests/compress.test.js` | Adaptive fallback widths and real Sharp encodes, including tight caps for `max_width` 100, 320 and 800, unrestricted fallback below 16 px, JPEG fallback, large outputs, never-enlarge behavior, `413` when no width fits, undecodable input, truncated-JPEG tolerance, the bounded fallback encode count, and a request-budget `504` regression that simulates a backwards wall-clock adjustment. |
-| `tests/integration.test.js` | The handler against a local `node:http` server pinned via a test-only resolver: transparent JPEG flattening, animated-source passthrough, `quality=0`, `jpeg=true`, unsupported redirect schemes, the `508` redirect limit, redirects into private or local addresses (including IPv4-mapped IPv6) rejected with `403` by the real resolver and address policy on every hop after the first, a delayed test resolver that cannot start an upstream request after the shared deadline, a zero-budget handler request proving that request-start and fallback checks share a monotonic clock despite a forward wall-clock jump, a redirect hostname rejected when the test resolver returns a private-address result, a redirect whose `Location` carries credentials rejected with `502` without its target being requested, `Referer` handling on same/cross-origin redirects, standard redirects (301/302/303/307/308) without a `Location` header mapping to `502`, and non-redirect 3xx responses (including 300 and 304) rejected without following their `Location`, every `x-*` telemetry header being listed in `Access-Control-Expose-Headers`, fixed `Accept`/`User-Agent`/`Accept-Language` and no `Cookie` upstream, legacy and encoded raw-query URLs, upstream timeout and mid-body stall mapping, the `413` input-size limit (including a streamed body without Content-Length), a `413` for an animated original above the response target, generic `application/octet-stream` image bytes detected by Sharp, a `415` for an explicit non-image Content-Type, a refused connection reported as `502 [ECONNREFUSED]`, malformed redirect Locations and empty or non-identity upstream bodies as `502`, the `413` 6 MP decode limit (single-frame, exactly-at-limit and multi-frame), never-enlarge with detected type, never-enlarge honoring `bw=1` and `max_width` (including the EXIF-rotated width), non-browser formats staying WebP, and WebP telemetry headers. |
+| `tests/integration.test.js` | The handler against a local `node:http` server pinned via a test-only resolver, plus mocked HTTP/TLS socket-lifecycle coverage for stalled connection setup and successful `connect`/`secureConnect` watchdog clearing: transparent JPEG flattening, animated-source passthrough, `quality=0`, `jpeg=true`, unsupported redirect schemes, the `508` redirect limit, redirects into private or local addresses (including IPv4-mapped IPv6) rejected with `403` by the real resolver and address policy on every hop after the first, a delayed test resolver that cannot start an upstream request after the shared deadline, a zero-budget handler request proving that request-start and fallback checks share a monotonic clock despite a forward wall-clock jump, a redirect hostname rejected when the test resolver returns a private-address result, a redirect whose `Location` carries credentials rejected with `502` without its target being requested, `Referer` handling on same/cross-origin redirects, standard redirects (301/302/303/307/308) without a `Location` header mapping to `502`, and non-redirect 3xx responses (including 300 and 304) rejected without following their `Location`, every `x-*` telemetry header being listed in `Access-Control-Expose-Headers`, fixed `Accept`/`User-Agent`/`Accept-Language` and no `Cookie` upstream, legacy and encoded raw-query URLs, upstream timeout, a TCP connect or TLS handshake that never completes (ended by the 5 s connection watchdog, not the 8 s deadline), and HTTP/TLS connections whose delayed response arrives after the connection threshold (proving `connect`/`secureConnect` clears that watchdog), plus mid-body stall mapping, the `413` input-size limit (including a streamed body without Content-Length), a `413` for an animated original above the response target, generic `application/octet-stream` and `binary/octet-stream` image bytes (including a mixed-case label with a parameter) detected by Sharp, a `415` for an explicit non-image Content-Type, a refused connection reported as `502 [ECONNREFUSED]`, malformed redirect Locations and empty or non-identity upstream bodies as `502`, the `413` 6 MP decode limit (single-frame, exactly-at-limit and multi-frame), never-enlarge with detected type, never-enlarge honoring `bw=1` and `max_width` (including the EXIF-rotated width), non-browser formats staying WebP, and WebP telemetry headers, plus the aggregate 6 MP cap on animated `jpeg=1`
+  passthrough. |
 
-The seven checked-in suites currently contain 116 tests: 63 in `test:fast` and
-53 in `test:integration`. The shared PNG-noise and animated-WebP fixture helpers live
+The seven checked-in suites currently contain 119 tests: 63 in `test:fast` and
+56 in `test:integration`. The shared PNG-noise and animated-WebP fixture helpers live
 in `tests/fixtures.js`; this is a helper module, not a test suite.
 
 The integration suite uses a small test-only configuration hook in
@@ -300,9 +326,10 @@ tests. It requests `proxy.test`, which the test resolver pins to
 production SSRF guard before the resolver is reached. Production defaults are
 unchanged and the hook is not reachable from a request.
 
-What the suites do **not** establish: a real HTTPS request (a trusted test
-certificate would be needed; pinning uses the same `lookup` option for both
-protocols), behavior against real internet hosts, rendering or CORS enforcement
+What the suites do **not** establish: a real HTTPS request or real TLS handshake
+timing (the connection-watchdog scenarios use mocked HTTP/TLS sockets; a trusted
+test certificate would be needed for a live HTTPS request; pinning uses the same
+`lookup` option for both protocols), behavior against real internet hosts, rendering or CORS enforcement
 in a real browser (the diagnostics page runs against a fake DOM), or real Netlify latency, peak
 memory, cold-start time, deployment artifact size, and concurrent-load safety.
 The integration suite now includes two targeted resolver tests: a deliberately
