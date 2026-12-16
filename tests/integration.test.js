@@ -6,7 +6,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import zlib from "node:zlib";
 import sharp from "sharp";
 
@@ -291,6 +293,134 @@ test("a body that stalls mid-download surfaces as 504 via the socket timer", asy
   }
 });
 
+test("incomplete TCP connects and TLS handshakes are ended by the connection watchdog", async () => {
+  // ClientRequest.setTimeout() starts only after connection. Simulate both
+  // phases explicitly: HTTP never emits `connect`; HTTPS reaches TCP connect
+  // but never emits `secureConnect`. Each must hit the separate watchdog.
+  configureForTests({ fetchTimeoutMs: 3_000, socketTimeoutMs: 200 });
+  try {
+    for (const { protocol, transport, completeTcpConnect } of [
+      { protocol: "http", transport: http, completeTcpConnect: () => {} },
+      {
+        protocol: "https",
+        transport: https,
+        completeTcpConnect: (socket) => {
+          socket.connecting = false;
+          socket.emit("connect");
+        },
+      },
+    ]) {
+      const socket = new EventEmitter();
+      socket.connecting = true;
+      let destroyedWith;
+      const originalRequest = transport.request;
+      transport.request = () => {
+        const request = new EventEmitter();
+        request.setTimeout = () => request;
+        request.end = () => {
+          request.emit("socket", socket);
+          completeTcpConnect(socket);
+        };
+        request.destroy = (error) => {
+          destroyedWith = error;
+          queueMicrotask(() => request.emit("error", error));
+          return request;
+        };
+        return request;
+      };
+      try {
+        const started = Date.now();
+        const response = await handler(event(
+          `${protocol}://proxy.test:${protocol === "https" ? 443 : 80}/connect-stalled.png`,
+        ));
+        assert.equal(response.statusCode, 504, response.body);
+        assert.ok(
+          Date.now() - started < 2_000,
+          `the ${protocol} connection watchdog, not the 3 s deadline, must fire`,
+        );
+        assert.equal(
+          socket.connecting,
+          protocol !== "https",
+          "the simulated socket must stall in its intended phase",
+        );
+        assert.equal(destroyedWith?.name, "TimeoutError", "the watchdog must destroy the upstream request");
+        assert.match(destroyedWith?.message || "", /connection timed out/i);
+      } finally {
+        transport.request = originalRequest;
+      }
+    }
+  } finally {
+    restoreBaseConfig();
+  }
+});
+
+test("the connection watchdog clears after HTTP connect and TLS secureConnect", async () => {
+  // A connection watchdog must not become a response-header timeout. Disable
+  // the separate inactivity timer in these mocked requests, establish the
+  // relevant protocol-ready event, then delay the response beyond the
+  // connection threshold. The real Sharp path should still complete normally.
+  const input = await noisePng(32, 24);
+  configureForTests({ fetchTimeoutMs: 1_000, socketTimeoutMs: 50 });
+  try {
+    for (const { protocol, transport, ready } of [
+      { protocol: "http", transport: http, ready: (socket) => socket.emit("connect") },
+      {
+        protocol: "https",
+        transport: https,
+        ready: (socket) => {
+          socket.emit("connect");
+          setTimeout(() => socket.emit("secureConnect"), 20);
+        },
+      },
+    ]) {
+      const originalRequest = transport.request;
+      let destroyedWith;
+      transport.request = () => {
+        const request = new EventEmitter();
+        request.setTimeout = () => request; // keep inactivity separate from the connection watchdog
+        request.destroy = (error) => {
+          destroyedWith = error;
+          queueMicrotask(() => request.emit("error", error));
+          return request;
+        };
+        request.end = () => {
+          const socket = new EventEmitter();
+          socket.connecting = true;
+          request.emit("socket", socket);
+          socket.connecting = false;
+          ready(socket);
+
+          setTimeout(() => {
+            const response = new EventEmitter();
+            response.statusCode = 200;
+            response.headers = { "content-type": "image/png" };
+            response.destroy = () => response.emit("close");
+            response[Symbol.asyncIterator] = async function* () {
+              yield input;
+              response.emit("close");
+            };
+            request.emit("response", response);
+          }, 120); // deliberately longer than the 50 ms connection threshold
+        };
+        return request;
+      };
+
+      try {
+        const response = await handler(event(
+          `${protocol}://proxy.test:${protocol === "https" ? 443 : 80}/ready.png`,
+        ));
+        assert.equal(response.statusCode, 200, response.body);
+        assert.equal(response.headers["content-type"], "image/webp");
+        assert.equal(destroyedWith, undefined, `${protocol} request must not be destroyed after readiness`);
+      } finally {
+        transport.request = originalRequest;
+      }
+    }
+  } finally {
+    restoreBaseConfig();
+  }
+});
+
 test("jpeg=true selects JPEG like jpeg=1; anything else stays WebP", async () => {
   serve("/flags.png", await noisePng(64, 48));
   for (const [jpeg, type] of [["true", "image/jpeg"], ["1", "image/jpeg"], ["0", "image/webp"], [undefined, "image/webp"]]) {
@@ -462,6 +592,20 @@ test("the decode limit counts every frame of an animated source", async () => {
   assert.equal(response.statusCode, 413, response.body);
 });
 
+test("animated jpeg=1 passthrough enforces the aggregate 6 MP limit", async () => {
+  // Each frame is 3.2 MP, but the two-frame stack is 6.4 MP. The passthrough
+  // returns before a decode, so the metadata probe must enforce this limit.
+  const animated = await animatedWebp(2000, 1600, ["#282828", "#c8c8c8"]);
+  const metadata = await sharp(animated, { animated: true }).metadata();
+  assert.equal(metadata.pages, 2, "fixture must be multi-frame");
+  assert.ok(metadata.width * metadata.height > 6_000_000, "fixture must exceed the aggregate pixel limit");
+  serve("/anim-big-jpeg.webp", animated, "image/webp");
+
+  const response = await handler(event(`${baseUrl}/anim-big-jpeg.webp`, { jpeg: "1" }));
+  assert.equal(response.statusCode, 413, response.body);
+  assert.match(response.body, /6 MP/);
+});
+
 test("never-enlarge keeps WebP when bw=1 or max_width needs a smaller, grayscale image", async () => {
   const jpeg = await tinyJpeg(); // 160x120 colour, WebP re-encode is larger
   serve("/small-color.jpg", jpeg, "image/jpeg");
@@ -564,14 +708,23 @@ test("every x-* telemetry header is exposed to cross-origin readers", async () =
   for (const name of exposed) assert.ok(name in response.headers, `${name} is exposed but not sent`);
 });
 
-test("application/octet-stream image bodies are detected from their bytes", async () => {
+// binary/octet-stream is S3's historical default label for objects stored
+// without a Content-Type; browsers display such images, so it must behave
+// exactly like application/octet-stream (including a parameter and mixed case).
+test("generic octet-stream image bodies (application/ and binary/) are detected from their bytes", async () => {
   const input = await noisePng(60, 40);
-  serve("/generic-binary.png", input, "application/octet-stream");
+  for (const [index, contentType] of [
+    "application/octet-stream",
+    "binary/octet-stream",
+    "Binary/Octet-Stream; charset=binary",
+  ].entries()) {
+    serve(`/generic-binary-${index}.png`, input, contentType);
 
-  const response = await handler(event(`${baseUrl}/generic-binary.png`));
-  assert.equal(response.statusCode, 200, response.body);
-  assert.match(response.headers["content-type"], /^image\//);
-  assert.equal(response.headers["x-bh-original-size"], String(input.length));
+    const response = await handler(event(`${baseUrl}/generic-binary-${index}.png`));
+    assert.equal(response.statusCode, 200, `${contentType}: ${response.body}`);
+    assert.match(response.headers["content-type"], /^image\//, contentType);
+    assert.equal(response.headers["x-bh-original-size"], String(input.length), contentType);
+  }
 });
 
 test("a non-image upstream Content-Type is rejected with 415", async () => {
