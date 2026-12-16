@@ -8,6 +8,7 @@
 | 2.2.27 | 1 | Stable |
 | 2.2.28 | 1 | Stable |
 | 2.2.29 | 1 | Stable |
+| 2.2.30 | 1 | Stable |
 
 ## Endpoint
 
@@ -55,7 +56,8 @@ clamps to 1 — a present value is never mistaken for an absent one. An empty or
 | Limit | Value |
 |---|---|
 | Upstream fetch deadline (DNS resolution + TCP connection establishment + all redirect hops + body download) | 8 s |
-| Connected-socket inactivity timeout (starts after TCP connection; resets on activity; aborts the shared controller → `504`) | 5 s |
+| TCP/TLS connection-establishment watchdog (runs until `connect`/`secureConnect`; aborts the shared controller → `504`) | 5 s |
+| Connected-socket inactivity timeout (`ClientRequest.setTimeout()`, active after connection and reset by socket activity; aborts the shared controller → `504`) | 5 s |
 | DNS lookup timeout (per hop, also bounded by the deadline above) | 2 s |
 | Redirects followed | 5 |
 | Source image size | 15 MiB (15 × 1024 × 1024 bytes) |
@@ -83,11 +85,11 @@ gateway error instead of the proxy's `504`.
 ## Serverless image-processing defaults
 
 - Sharp WebP uses `effort: 4` to favor response time over maximum compression effort, `smartSubsample: true`, and `mixed: true` for animated input only. `minSize` is not used (animation-only, ~3× slower for the same size in local measurements).
-- When the output would exceed the response target, one lower-quality encode is tried, then narrower widths chosen by a size model (size ∝ width^k, re-fitted from the last two measurements), within the fallback-encode and request-budget limits above.
+- When the output would exceed the response target, one lower-quality encode is tried when the requested quality is above its codec floor (WebP 10; JPEG 20). At or below that floor, the duplicate-quality pass is skipped. Narrower widths are then chosen by a size model (size ∝ width^k, re-fitted from the last two measurements), within the fallback-encode and request-budget limits above.
 - Sharp uses `concurrency(1)` to keep per-image native thread usage predictable; this does not cap concurrent function invocations.
 - Each Sharp/libvips pipeline has an 8 s processing timeout. Sharp excludes time spent waiting for a libuv worker, and the timeout is per pipeline rather than a whole-request deadline.
 - Decoding uses `failOn: "none"`, so truncated or slightly corrupt images (common on real sites) are still compressed instead of failing; non-image data still fails. The pixel limit and processing timeout always apply.
-- Input decoding is limited to 6 MP by default (`MAX_INPUT_PIXELS` in `functions/index.js`). An image above it is rejected with `413` before any decode, and for multi-frame input the pixels of all frames are summed. Increase only after measuring peak memory and concurrent-request behavior on a Netlify deploy preview.
+- Input images are limited to 6 MP by default (`MAX_INPUT_PIXELS` in `functions/index.js`). Header metadata is checked before any passthrough or decode, and multi-frame dimensions are treated as one vertically stacked image so all frames count toward the limit. An image above it is rejected with `413`. Sharp's decode-time pixel limit remains enabled as a second guard. Increase only after measuring peak memory and concurrent-request behavior on a Netlify deploy preview.
 - Sharp cache and Node/libuv thread-pool defaults are unchanged until benchmarks show they are a bottleneck.
 - Each fallback encode re-decodes the source. Decoding once to raw pixels was measured (3000×2000 JPEG, four probe widths): 805 ms vs 897 ms, about 10% faster, but it holds up to ~24 MB of raw RGBA for a 6 MP input. It is not used; libvips shrink-on-load already makes narrow re-decodes cheap.
 
@@ -116,7 +118,7 @@ uses the telemetry headers for statistics.
 HTTP/1.1 200 OK
 Content-Type: image/webp
 X-BH-Backend: bandwidth-proxy-2
-X-BH-Version: 2.2.29
+X-BH-Version: 2.2.30
 X-BH-Api: 1
 X-BH-Features: webp,grayscale,maxwidth,stats
 X-BH-Original-Size: <bytes>
@@ -130,27 +132,29 @@ X-Bytes-Saved: <bytes>
 When `jpeg=1` is requested and the accepted source is multi-frame (any
 raster format: GIF/WebP/TIFF/APNG/animated AVIF/HEIF), the original animated
 bytes are returned unmodified, because JPEG cannot carry animation. The proxy
-probes accepted upstream responses whose Content-Type is absent, `image/*`, or
-`application/octet-stream`, detecting `metadata.pages` from the bytes rather
-than trusting the MIME label. Explicit non-image Content-Type values are
-rejected with `415` before the body is read. `bw` and `max_width` are not
+probes accepted upstream responses whose Content-Type is absent, `image/*`, or a
+generic binary type (`application/octet-stream` or `binary/octet-stream`),
+detecting `metadata.pages` from the bytes rather than trusting the MIME label.
+Explicit non-image Content-Type values are rejected with `415` before the body
+is read. `bw` and `max_width` are not
 applied on the animated passthrough path, since the bytes are returned as they
 are; WebP output applies both. If the accepted bytes exceed the 4.3 MB response
 target, the request fails with `413` rather than producing a response Netlify
 would reject.
 
-For WebP output, if compression would make the representation larger, the
-original image bytes are returned instead and compressed/original size are
-equal, but only when the original is a format every Chromium browser displays
-(JPEG, PNG, GIF, WebP, AVIF) **and** already satisfies the request: its
-displayed width is at most `max_width` (when set; EXIF orientations 5–8 swap
-the stored width and height, so the rotated width is used), and it is already
-grayscale when `bw=1`.
-Otherwise the (larger) WebP is returned so grayscale and width limits are
-always honored. The media type is detected from the bytes, not
-taken from the upstream `Content-Type`. Any other format (TIFF, HEIC, JPEG XL,
-SVG) is always returned as WebP, even when larger. Explicit `jpeg=1` requests
-for static images are always returned as JPEG.
+For WebP output, if the encoded representation would be equal to or larger
+than the original (including an exact size tie), the original image bytes are
+returned instead. In this branch, the response's compressed-size and
+original-size telemetry values are equal. This applies only when the original
+is a browser-safe format (JPEG, PNG, GIF, WebP, AVIF) and already satisfies the
+request: its displayed width is at most `max_width` (when set; EXIF orientations
+5–8 swap the stored width and height, so the rotated width is used), and it is
+already grayscale when `bw=1`.
+Otherwise the WebP output is returned so grayscale and width limits are always
+honored; that output may be larger than the original. The media type is
+detected from the bytes, not taken from the upstream `Content-Type`. Any other
+format (TIFF, HEIC, JPEG XL, SVG) is always returned as WebP, even when larger.
+Explicit `jpeg=1` requests for static images are always returned as JPEG.
 
 ## CORS
 
@@ -200,12 +204,12 @@ a broken deployment is diagnosable from the response body.
 | 403 | `url` is a literal private/local host, a hostname resolved to a private address, or a redirect led to a private address |
 | 405 | Method other than `GET`/`OPTIONS` (`Allow: GET, OPTIONS`) |
 | 413 | Source above 15 MiB or above the 6 MP decoding limit, optimized output cannot fit the response target within the fallback-encode limit, or original bytes above the target would have to be returned unmodified |
-| 415 | Upstream explicitly returned a non-image `Content-Type` other than generic `application/octet-stream` (which is checked against the actual bytes by Sharp) |
+| 415 | Upstream explicitly returned a non-image `Content-Type` other than a generic binary type, `application/octet-stream` or `binary/octet-stream` (S3's historical default label), which is checked against the actual bytes by Sharp |
 | 4xx/5xx | Upstream error statuses are passed through |
 | 500 | Other processing failure (for example, undecodable image data) |
 | 502 | DNS failure, upstream connection failure `[<code>]`, invalid redirect (including one whose `Location` carries credentials), an empty upstream body, a `Content-Encoding` other than `identity`, or an upstream non-success status outside 400–599 (including non-redirect 3xx responses) |
 | 503 | Sharp is unavailable on the runtime |
-| 504 | Upstream deadline or socket inactivity timeout (including a body that stalls mid-download), Sharp processing timeout, or request budget exhausted before a fitting output was found |
+| 504 | Upstream deadline, TCP/TLS connection-establishment watchdog, connected-socket inactivity timeout (including a body that stalls mid-download), Sharp processing timeout, or request budget exhausted before a fitting output was found |
 | 508 | More than 5 redirects |
 
 ## Security
@@ -238,9 +242,13 @@ a broken deployment is diagnosable from the response body.
   every redirect hop and the body download. DNS resolution observes the same
   abort signal; the deadline is checked before each hop and immediately before
   opening each upstream socket. A DNS answer that arrives after the deadline
-  is discarded, so no upstream request starts after it (`504`). The 5 s
-  connected-socket inactivity timer starts only after TCP connection and resets
-  on socket activity; it aborts the same controller.
+  is discarded, so no upstream request starts after it (`504`). Node's
+  `ClientRequest.setTimeout()` only starts after the socket connects, so a
+  separate 5 s watchdog runs through TCP `connect` or TLS `secureConnect` to
+  bound connection establishment. After connection, a separate 5 s socket
+  inactivity timeout resets on activity and covers a stalled response body.
+  Both timers abort the same controller and return `504`; the shared 8 s
+  deadline remains the overall bound across DNS, redirects and body download.
 - Upstream response headers are allow-listed (`etag`, `last-modified`,
   `expires`) and are forwarded only when the original bytes are returned; a
   re-encoded image is a new representation and gets none of them.
